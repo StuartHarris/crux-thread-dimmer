@@ -1,0 +1,77 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: short
+  CI: 1
+  # kache cannot cache incremental builds, so turn them off.
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # rustup reads rust-toolchain.toml and installs stable with rustfmt,
+      # clippy and the riscv32imac target.
+      - name: Install the toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      # kache keeps its store in the GitHub Actions cache.
+      - uses: ./.github/actions/kache
+        with:
+          manifest-key: ${{ github.workflow }}-${{ github.job }}
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-nextest
+
+      # `just check` runs rustfmt, clippy with the pedantic and nursery lints
+      # as errors, and the no_std check of the core.
+      - name: Check, build and test
+        run: just check build test
+
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # The Matter stack compiles mbedTLS and OpenThread with cmake and clang,
+      # and bindgen needs libclang.
+      - name: Install the C tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends cmake clang libclang-dev
+
+      # rustup reads firmware/rust-toolchain.toml and installs the pinned
+      # nightly with rust-src, llvm-tools, rustfmt, clippy and the riscv32imac
+      # target.
+      - name: Install the toolchain
+        working-directory: firmware
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: ./.github/actions/kache
+        with:
+          manifest-key: ${{ github.workflow }}-${{ github.job }}
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      # `just firmware clippy` also denies the pedantic and nursery lints.
+      - name: Check, lint and build the firmware
+        run: just firmware check clippy build
