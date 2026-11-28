@@ -19,5 +19,5 @@ pub mod capabilities;
 pub mod features;
 
 pub use app::*;
-pub use capabilities::switch::{SwitchEmit, SwitchEvent};
+pub use capabilities::switch::{Switch, SwitchEmit, SwitchEvent};
 pub use crux_core::Core;

@@ -6,7 +6,7 @@ use crux_time::{TimerOutcome, operation::NotifyAfter};
 
 use super::{Event as ButtonsEvent, LONG_PRESS};
 use crate::{
-    Button, Cmd, Contact, Dimmer, Event, Model, SwitchEmit, SwitchEvent, ViewModel,
+    Button, Cmd, Contact, Dimmer, Event, Model, Switch, SwitchEmit, SwitchEvent, ViewModel,
     app::EffectTestExt,
 };
 
@@ -30,7 +30,13 @@ fn view(model: &Model) -> ViewModel {
 /// Asserts that the next effect of `command` emits `event` for `button`.
 fn expect_emit(command: &mut Cmd, button: Button, event: SwitchEvent) {
     let request = command.expect_effect().expect_switch_emit();
-    assert_eq!(request.operation, SwitchEmit { button, event });
+    assert_eq!(
+        request.operation,
+        SwitchEmit {
+            switch: Switch::Button(button),
+            event
+        }
+    );
 }
 
 /// The long-press timer of a press: the command of the close, which waits
@@ -129,13 +135,13 @@ fn a_long_press_emits_long_press_then_long_release() {
     assert_eq!(
         request.operation,
         SwitchEmit {
-            button: Button::Up,
+            switch: Switch::Button(Button::Up),
             event: SwitchEvent::LongPress
         }
     );
     assert!(command.is_done());
     assert_eq!(view(&model).position(Button::Up), 1);
-    let Model::Running { buttons } = &model else {
+    let Model::Running { buttons, .. } = &model else {
         panic!("not running");
     };
     assert!(buttons.is_long(Button::Up));
@@ -195,7 +201,7 @@ fn a_timer_of_an_older_press_does_nothing() {
 
     command.expect_no_effect_or_events();
     assert!(command.is_done());
-    let Model::Running { buttons } = &model else {
+    let Model::Running { buttons, .. } = &model else {
         panic!("not running");
     };
     assert!(!buttons.is_long(Button::Left));
@@ -257,7 +263,7 @@ fn two_buttons_are_independent() {
     let event = up.complete();
     let mut command = Dimmer.update(event, &mut model);
     expect_emit(&mut command, Button::Up, SwitchEvent::LongPress);
-    let Model::Running { buttons } = &model else {
+    let Model::Running { buttons, .. } = &model else {
         panic!("not running");
     };
     assert!(buttons.is_long(Button::Up));
