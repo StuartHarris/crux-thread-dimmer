@@ -65,7 +65,7 @@ pub enum Contact {
 pub enum Event {
     /// The shell has started. The core does nothing until it gets this event.
     ///
-    /// A second `Start` forgets the presses and the batch of detents that
+    /// A second `Start` forgets the presses and the turn of the wheel that
     /// are in progress, and sends no Switch event for them.
     Start,
     /// The contact of a button changed. Refer to
@@ -90,7 +90,7 @@ pub enum Event {
     /// its long-press timers. The shell never sends them.
     Buttons(buttons::Event),
     /// The internal events of the wheel feature. The core makes them from the
-    /// timers of a batch of detents. The shell never sends them.
+    /// timers of a turn of the wheel. The shell never sends them.
     Batch(wheel::Event),
 }
 
@@ -102,13 +102,13 @@ pub enum Effect {
     /// button changed.
     Render(RenderOperation),
     /// Emit a Matter Switch event: a press, a long press or a release of a
-    /// button, or the end of a batch of detents of the wheel.
+    /// button, or a number of detents of the wheel.
     SwitchEmit(SwitchEmit),
-    /// Start the long-press timer of a button, or a timer of a batch of
-    /// detents.
+    /// Start the long-press timer of a button, or a timer of a turn of the
+    /// wheel.
     TimeNotifyAfter(time::NotifyAfter),
     /// Clear the long-press timer of a button that opened before the
-    /// long-press time, or a timer of a batch that ended.
+    /// long-press time, or a timer of a turn or a batch that ended.
     TimeClear(time::ClearTimer),
 }
 
@@ -183,8 +183,8 @@ impl App for Dimmer {
     }
 }
 
-/// Starts the core, or starts it again. Each button is up, and no batch of
-/// detents is in progress.
+/// Starts the core, or starts it again. Each button is up, and no turn of
+/// the wheel is in progress.
 fn start(model: &mut Model) -> Cmd {
     buttons::reset(model);
     wheel::reset(model);

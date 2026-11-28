@@ -103,7 +103,7 @@ impl Shell {
     ///
     /// First, the timers that were due at `at_ms` expire. Thus a release
     /// after the long-press time is a long release, and a detent after the
-    /// quiet time starts a new batch. This is also true when the task gets
+    /// quiet time starts a new turn. This is also true when the task gets
     /// the input before it gets the timer.
     pub fn input(&mut self, event: Event, at_ms: u64) -> Vec<Job> {
         let mut jobs = self.expire(at_ms);
@@ -222,10 +222,10 @@ mod tests {
     const LONG_MS: u64 = 500;
 
     /// The quiet time of a batch of detents, in milliseconds.
-    const QUIET_MS: u64 = 300;
+    const QUIET_MS: u64 = 150;
 
     /// The maximum time of a batch of detents, in milliseconds.
-    const BATCH_MS: u64 = 600;
+    const BATCH_MS: u64 = 300;
 
     fn started() -> Shell {
         let mut shell = Shell::new();
@@ -409,82 +409,141 @@ mod tests {
     }
 
     #[test]
-    fn detents_give_one_event_after_the_quiet_time() {
+    fn the_first_detent_emits_at_once_and_the_next_detents_give_one_event() {
         let mut shell = started();
 
-        assert_eq!(turn(&mut shell, Direction::Clockwise, 1000), []);
+        assert_eq!(
+            turn(&mut shell, Direction::Clockwise, 1000),
+            [emit_turn(Direction::Clockwise, 1)]
+        );
         assert_eq!(turn(&mut shell, Direction::Clockwise, 1100), []);
         assert_eq!(turn(&mut shell, Direction::Clockwise, 1200), []);
         assert_eq!(shell.next_due(), Some(1200 + QUIET_MS));
 
-        assert_eq!(shell.expire(1499), []);
-        assert_eq!(shell.expire(1500), [emit_turn(Direction::Clockwise, 3)]);
-        // The end of the batch clears the limit timer.
+        assert_eq!(shell.expire(1200 + QUIET_MS - 1), []);
+        assert_eq!(
+            shell.expire(1200 + QUIET_MS),
+            [emit_turn(Direction::Clockwise, 2)]
+        );
+        // The end of the turn clears the limit timer.
         assert_eq!(shell.timer_count(), 0);
         // A detent moves no button.
         assert_eq!(shell.view(), ViewModel::default());
     }
 
     #[test]
-    fn two_batch_timers_due_at_once_give_one_event() {
+    fn one_detent_gives_one_event_and_nothing_after_the_quiet_time() {
         let mut shell = started();
-        for at_ms in [1000, 1200, 1400] {
+
+        assert_eq!(
+            turn(&mut shell, Direction::Anticlockwise, 1000),
+            [emit_turn(Direction::Anticlockwise, 1)]
+        );
+        assert_eq!(shell.next_due(), Some(1000 + QUIET_MS));
+        assert_eq!(shell.expire(1000 + QUIET_MS), []);
+        assert_eq!(shell.timer_count(), 0);
+
+        // The turn ended, so the next detent emits at once again.
+        assert_eq!(
+            turn(&mut shell, Direction::Anticlockwise, 2000),
+            [emit_turn(Direction::Anticlockwise, 1)]
+        );
+    }
+
+    #[test]
+    fn the_limit_timer_and_then_the_quiet_timer_due_at_once_give_one_event() {
+        let mut shell = started();
+        for at_ms in [1000, 1100, 1200, 1300] {
             turn(&mut shell, Direction::Clockwise, at_ms);
         }
 
-        // The run hook is late, so the quiet timer and the limit timer are
-        // both due.
-        assert_eq!(shell.expire(1800), [emit_turn(Direction::Clockwise, 3)]);
+        // The run hook is late, so the limit timer (due at 1400) and the
+        // quiet timer (due at 1450) are both due.
+        assert_eq!(shell.expire(1500), [emit_turn(Direction::Clockwise, 3)]);
         assert_eq!(shell.timer_count(), 0);
     }
 
     #[test]
-    fn a_slow_turn_gives_an_event_at_the_maximum_time() {
-        let mut shell = started();
-
-        for at_ms in [1000, 1250, 1500] {
-            assert_eq!(turn(&mut shell, Direction::Anticlockwise, at_ms), []);
-        }
-        assert_eq!(shell.next_due(), Some(1000 + BATCH_MS));
-
-        assert_eq!(
-            shell.expire(1000 + BATCH_MS),
-            [emit_turn(Direction::Anticlockwise, 3)]
-        );
-        assert_eq!(shell.timer_count(), 0);
-    }
-
-    #[test]
-    fn a_detent_after_a_missed_quiet_timer_starts_a_new_batch() {
+    fn the_quiet_timer_and_then_the_limit_timer_due_at_once_give_one_event() {
         let mut shell = started();
         turn(&mut shell, Direction::Clockwise, 1000);
         turn(&mut shell, Direction::Clockwise, 1100);
 
-        // The quiet timer was due at 1400, but the detent arrives first.
-        let jobs = turn(&mut shell, Direction::Clockwise, 1450);
-
-        assert_eq!(jobs, [emit_turn(Direction::Clockwise, 2)]);
-        assert_eq!(shell.next_due(), Some(1450 + QUIET_MS));
-        assert_eq!(
-            shell.expire(1450 + QUIET_MS),
-            [emit_turn(Direction::Clockwise, 1)]
-        );
+        // The run hook is late, so the quiet timer (due at 1250) and the
+        // limit timer (due at 1400) are both due.
+        assert_eq!(shell.expire(1500), [emit_turn(Direction::Clockwise, 1)]);
+        assert_eq!(shell.timer_count(), 0);
     }
 
     #[test]
-    fn a_reversal_gives_the_event_of_the_old_batch_at_once() {
+    fn a_slow_turn_gives_an_event_at_the_maximum_time_and_continues() {
+        let mut shell = started();
+
+        assert_eq!(
+            turn(&mut shell, Direction::Anticlockwise, 1000),
+            [emit_turn(Direction::Anticlockwise, 1)]
+        );
+        for at_ms in [1100, 1240, 1380] {
+            assert_eq!(turn(&mut shell, Direction::Anticlockwise, at_ms), []);
+        }
+        assert_eq!(shell.next_due(), Some(1100 + BATCH_MS));
+
+        assert_eq!(
+            shell.expire(1100 + BATCH_MS),
+            [emit_turn(Direction::Anticlockwise, 3)]
+        );
+        // The quiet timer of the last detent continues.
+        assert_eq!(shell.timer_count(), 1);
+        assert_eq!(shell.next_due(), Some(1380 + QUIET_MS));
+
+        // The turn continues, so the next detent opens a new batch.
+        assert_eq!(turn(&mut shell, Direction::Anticlockwise, 1450), []);
+        assert_eq!(
+            shell.expire(1450 + QUIET_MS),
+            [emit_turn(Direction::Anticlockwise, 1)]
+        );
+        assert_eq!(shell.timer_count(), 0);
+    }
+
+    #[test]
+    fn a_detent_after_a_missed_quiet_timer_starts_a_new_turn() {
+        let mut shell = started();
+        turn(&mut shell, Direction::Clockwise, 1000);
+        turn(&mut shell, Direction::Clockwise, 1100);
+
+        // The quiet timer was due at 1250, but the detent arrives first.
+        let jobs = turn(&mut shell, Direction::Clockwise, 1300);
+
+        assert_eq!(
+            jobs,
+            [
+                emit_turn(Direction::Clockwise, 1),
+                emit_turn(Direction::Clockwise, 1)
+            ]
+        );
+        assert_eq!(shell.next_due(), Some(1300 + QUIET_MS));
+        assert_eq!(shell.expire(1300 + QUIET_MS), []);
+        assert_eq!(shell.timer_count(), 0);
+    }
+
+    #[test]
+    fn a_reversal_gives_the_event_of_the_old_batch_and_the_new_detent_at_once() {
         let mut shell = started();
         turn(&mut shell, Direction::Clockwise, 1000);
         turn(&mut shell, Direction::Clockwise, 1050);
+        turn(&mut shell, Direction::Clockwise, 1080);
 
         let jobs = turn(&mut shell, Direction::Anticlockwise, 1100);
 
-        assert_eq!(jobs, [emit_turn(Direction::Clockwise, 2)]);
-        assert_eq!(shell.timer_count(), 2);
         assert_eq!(
-            shell.expire(1100 + QUIET_MS),
-            [emit_turn(Direction::Anticlockwise, 1)]
+            jobs,
+            [
+                emit_turn(Direction::Clockwise, 2),
+                emit_turn(Direction::Anticlockwise, 1)
+            ]
         );
+        assert_eq!(shell.timer_count(), 1);
+        assert_eq!(shell.expire(1100 + QUIET_MS), []);
         assert_eq!(shell.timer_count(), 0);
     }
 
@@ -492,14 +551,22 @@ mod tests {
     fn a_fast_turn_gives_an_event_at_the_maximum_count() {
         let mut shell = started();
         let max = shared::features::wheel::MAX_PRESSES;
+        assert_eq!(
+            turn(&mut shell, Direction::Clockwise, 1000),
+            [emit_turn(Direction::Clockwise, 1)]
+        );
 
         for detent in 1..max {
             let at_ms = 1000 + u64::from(detent) * 20;
             assert_eq!(turn(&mut shell, Direction::Clockwise, at_ms), []);
         }
-        let jobs = turn(&mut shell, Direction::Clockwise, 1000 + u64::from(max) * 20);
+        let last_ms = 1000 + u64::from(max) * 20;
+        let jobs = turn(&mut shell, Direction::Clockwise, last_ms);
 
         assert_eq!(jobs, [emit_turn(Direction::Clockwise, max)]);
+        // The quiet timer of the turn runs.
+        assert_eq!(shell.timer_count(), 1);
+        assert_eq!(shell.expire(last_ms + QUIET_MS), []);
         assert_eq!(shell.timer_count(), 0);
     }
 
@@ -507,12 +574,12 @@ mod tests {
     fn a_button_and_the_wheel_at_the_same_time() {
         let mut shell = started();
         close(&mut shell, Button::Left, 1000);
-        turn(&mut shell, Direction::Clockwise, 1100);
 
         assert_eq!(
-            shell.expire(1100 + QUIET_MS),
+            turn(&mut shell, Direction::Clockwise, 1100),
             [emit_turn(Direction::Clockwise, 1)]
         );
+        assert_eq!(shell.expire(1100 + QUIET_MS), []);
         assert_eq!(
             contact(&mut shell, Button::Left, Contact::Open, 1450),
             [

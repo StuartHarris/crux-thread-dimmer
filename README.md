@@ -43,15 +43,25 @@ Each wheel switch is a momentary switch with the features MS, MSM and AS
 (action switch). Its `MultiPressMax` attribute is 8. Each detent of the wheel
 is one press of the switch of its direction.
 
-The core collects the detents of one turn into a batch. At the end of the
-batch, the switch sends one `MultiPressComplete` event with the number of
-detents. One event for a batch uses less airtime on the Thread mesh than one
-event for each detent. A batch ends when one of these occurs:
+A turn is a sequence of detents in one direction, with less than 150 ms
+between two detents. The switch sends the first detent of a turn at once, as
+one `MultiPressComplete` event with the count 1. Thus each turn starts with a
+`multi_press_1` event, and the controller can change the light without a
+delay.
 
-- No detent comes for 300 ms.
-- 600 ms pass after the first detent of the batch.
+The core collects the detents that follow in the same turn into batches. At
+the end of a batch, the switch sends one `MultiPressComplete` event with the
+number of detents. One event for a batch uses less airtime on the Thread mesh
+than one event for each detent. A batch ends when one of these occurs:
+
+- No detent comes for 150 ms. This also ends the turn.
+- 300 ms pass after the first detent of the batch.
 - The batch gets its eighth detent.
-- A detent comes in the other direction. That detent starts a new batch.
+- A detent comes in the other direction. That detent starts a new turn, so
+  the switch sends it at once.
+
+After the end of a batch by time or by count, the turn continues. The next
+detent opens a new batch, and the switch does not send it at once.
 
 Thus a long turn gives an event at regular intervals while the wheel turns.
 The Matter integration of Home Assistant shows the events as the event types
