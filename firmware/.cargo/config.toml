@@ -1,0 +1,20 @@
+[build]
+target = "riscv32imac-unknown-none-elf"
+
+[target.riscv32imac-unknown-none-elf]
+# Flash the image and show the log.
+runner = "espflash flash --chip esp32h2 --monitor"
+rustflags = [
+  "-C", "link-arg=-Tlinkall.x",
+  # Gives esp-backtrace a stack trace after a panic.
+  "-C", "force-frame-pointers",
+  # The small software backends of SHA-2 and AES, as in the rs-matter-embassy examples.
+  "--cfg", "sha2_backend_soft=\"compact\"",
+  "--cfg", "aes_backend_soft=\"compact\"",
+]
+
+[unstable]
+build-std = ["core", "alloc", "panic_abort"]
+
+[env]
+ESP_LOG = "info"

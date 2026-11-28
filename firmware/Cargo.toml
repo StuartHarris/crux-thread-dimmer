@@ -1,0 +1,92 @@
+[package]
+name = "dimmer-firmware"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Firmware of the dimmer for the Olimex ESP32-H2-DevKit-LiPo"
+
+# The firmware is its own workspace, because it builds for
+# `riscv32imac-unknown-none-elf`. The `logic` crate in `firmware/logic` is a
+# member of the root workspace, so its host tests run with `just test` there.
+# The `exclude` line stops cargo from reading it as a member here.
+[workspace]
+exclude = ["logic"]
+
+[[bin]]
+name = "dimmer"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+logic = { path = "logic", package = "firmware-logic" }
+
+# The Matter stack, at the revision that was reviewed on 2026-11-28.
+# `Cargo.lock` pins the other dependencies to the reviewed revisions.
+rs-matter-embassy = { git = "https://github.com/sysgrok/rs-matter-embassy", rev = "d9456b8f61e1c3c38c1538c776ff874590364b12", default-features = false, features = [
+  "esp",
+  "log",
+  "trouble",
+  "esp-thread",
+  "mbedtls",
+  "openthread-heap-int-8192",
+] }
+# The IEEE 802.15.4 radio driver. This dependency only selects the chip.
+openthread-driver-esp = { version = "0.1", features = ["esp32h2"] }
+
+esp-hal = { version = "~1.2", features = ["esp32h2", "log-04", "unstable", "exception-handler"] }
+esp-rtos = { version = "0.4", features = ["esp32h2", "esp-radio", "embassy"] }
+esp-alloc = { version = "0.11" }
+esp-radio = { version = "1.0.0-beta.1", features = ["esp32h2", "ble", "log-04", "unstable"] }
+esp-bootloader-esp-idf = { version = "0.6", features = ["esp32h2", "log-04", "embedded-storage"] }
+esp-metadata-generated = { version = "0.6", features = ["esp32h2"] }
+# The log goes to the USB port that the board marks USB1 (USB-Serial-JTAG).
+esp-println = { version = "0.18", features = ["esp32h2", "log-04"] }
+esp-backtrace = { version = "0.20", features = ["esp32h2", "panic-handler", "println"] }
+portable-atomic = { version = "1", features = ["critical-section"] }
+tinyrlibc = { version = "0.5", default-features = false, features = ["memchr", "utoa", "strtoul"] }
+
+embassy-executor = "0.10"
+embassy-embedded-hal = "0.6"
+embassy-time = "0.5"
+embassy-futures = "0.1"
+embassy-sync = "0.8"
+static_cell = "2"
+log = "0.4"
+
+[profile.dev]
+opt-level = "s"
+
+[profile.release]
+codegen-units = 1
+debug = 2
+debug-assertions = false
+opt-level = "s"
+overflow-checks = false
+
+# The same patches as the ESP examples of rs-matter-embassy at the reviewed
+# revision. `Cargo.lock` pins each git source to the reviewed commit.
+[patch.crates-io]
+esp-hal = { git = "https://github.com/esp-rs/esp-hal" }
+esp-rtos = { git = "https://github.com/esp-rs/esp-hal" }
+esp-alloc = { git = "https://github.com/esp-rs/esp-hal" }
+esp-backtrace = { git = "https://github.com/esp-rs/esp-hal" }
+esp-println = { git = "https://github.com/esp-rs/esp-hal" }
+esp-radio = { git = "https://github.com/esp-rs/esp-hal" }
+esp-radio-rtos-driver = { git = "https://github.com/esp-rs/esp-hal" }
+esp-bootloader-esp-idf = { git = "https://github.com/esp-rs/esp-hal" }
+esp-metadata-generated = { git = "https://github.com/esp-rs/esp-hal" }
+esp-phy = { git = "https://github.com/esp-rs/esp-hal" }
+esp-sync = { git = "https://github.com/esp-rs/esp-hal" }
+esp-rom-sys = { git = "https://github.com/esp-rs/esp-hal" }
+esp-hal-procmacros = { git = "https://github.com/esp-rs/esp-hal" }
+esp-riscv-rt = { git = "https://github.com/esp-rs/esp-hal" }
+xtensa-lx-rt = { git = "https://github.com/esp-rs/esp-hal" }
+embassy-net = { git = "https://github.com/embassy-rs/embassy" }
+embassy-net-driver-channel = { git = "https://github.com/embassy-rs/embassy" }
+embassy-time = { git = "https://github.com/embassy-rs/embassy" }
+embassy-time-driver = { git = "https://github.com/embassy-rs/embassy" }
+embassy-time-queue-utils = { git = "https://github.com/embassy-rs/embassy" }
+embassy-executor = { git = "https://github.com/embassy-rs/embassy" }
+embassy-embedded-hal = { git = "https://github.com/embassy-rs/embassy" }
