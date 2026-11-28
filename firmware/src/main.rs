@@ -10,9 +10,10 @@
 //!   reports its position in the `CurrentPosition` attribute.
 //! - Endpoints 7 and 8: a Generic Switch for each direction of the wheel,
 //!   clockwise and anticlockwise. Each switch is an action switch. It sends
-//!   only `MultiPressComplete`, with the number of detents in a batch. It
-//!   does not send `InitialPress`, which the Matter specification makes
-//!   mandatory, to save airtime.
+//!   only `MultiPressComplete`: the count 1 at once for the first detent of
+//!   a turn, then the number of detents in each batch. It does not send
+//!   `InitialPress`, which the Matter specification makes mandatory, to save
+//!   airtime.
 //!
 //! The Crux core (`shared`) decides the Switch events. Each button task
 //! removes the bounce and sends the contact changes to [`INPUTS`]. The wheel
@@ -423,9 +424,10 @@ fn wheel_handlers<R: Rng>(rand: &mut R) -> impl AsyncHandler + use<R> {
 /// The Switch cluster of one direction of the wheel.
 ///
 /// The switch is an action switch (AS) with multi-press (MSM). It sends only
-/// `MultiPressComplete`, with the number of detents in a batch. It does not
-/// send `InitialPress`, to save airtime. This is a deliberate difference
-/// from the Matter specification, which makes `InitialPress` mandatory.
+/// `MultiPressComplete`. The count is 1 for the first detent of a turn, and
+/// then the number of detents in each batch. It does not send
+/// `InitialPress`, to save airtime. This is a deliberate difference from the
+/// Matter specification, which makes `InitialPress` mandatory.
 ///
 /// The Switch cluster does not allow the release feature (MSR) together with
 /// AS. A detent does not hold the switch down, so `CurrentPosition` is
