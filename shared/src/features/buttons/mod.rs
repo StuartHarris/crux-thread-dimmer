@@ -24,7 +24,7 @@ use crux_time::{TimerHandle, TimerOutcome, clock::Time};
 
 use crate::{
     Button, Cmd, Contact, Model,
-    capabilities::switch::{Switch, SwitchEvent},
+    capabilities::switch::{self, Switch, SwitchEvent},
 };
 
 /// The time that a contact must stay closed for a long press.
@@ -109,7 +109,7 @@ impl State {
 /// The contact of `button` changed. Refer to [`Press`]. Before `Start`, the
 /// core ignores the change.
 pub fn contact(button: Button, contact: Contact, model: &mut Model) -> Cmd {
-    let Model::Running { buttons } = model else {
+    let Model::Running { buttons, .. } = model else {
         return Cmd::done();
     };
     let press = &mut buttons.presses[button.index()];
@@ -140,7 +140,7 @@ pub fn contact(button: Button, contact: Contact, model: &mut Model) -> Cmd {
 /// now, the press becomes long. A timer that the core cleared, or the timer
 /// of an older press, does nothing.
 fn timer_ended(button: Button, outcome: TimerOutcome, model: &mut Model) -> Cmd {
-    let Model::Running { buttons } = model else {
+    let Model::Running { buttons, .. } = model else {
         return Cmd::done();
     };
     let press = &mut buttons.presses[button.index()];
@@ -156,7 +156,7 @@ fn timer_ended(button: Button, outcome: TimerOutcome, model: &mut Model) -> Cmd 
 /// Forgets each press, and clears each long-press timer that runs. The
 /// core calls this function at `Start`.
 pub fn reset(model: &mut Model) {
-    let Model::Running { buttons } = model else {
+    let Model::Running { buttons, .. } = model else {
         return;
     };
     for press in &mut buttons.presses {
@@ -166,9 +166,9 @@ pub fn reset(model: &mut Model) {
     }
 }
 
-/// Emits `event` for `button`.
+/// Emits `event` for the switch of `button`.
 fn emit(button: Button, event: SwitchEvent) -> Cmd {
-    Switch::emit(button, event).build()
+    switch::emit(Switch::Button(button), event).build()
 }
 
 #[cfg(test)]

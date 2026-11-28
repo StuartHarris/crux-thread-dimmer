@@ -1,21 +1,24 @@
 //! Firmware of the dimmer on the Olimex ESP32-H2-DevKit-LiPo.
 //!
-//! The firmware is a Matter device on Thread. It has these endpoints:
+//! The firmware is a Matter device on Thread. It has these endpoints
+//! (`logic::shell::endpoint_id`):
 //!
-//! - Endpoint 1: an On/Off light, which is the test device of rs-matter. The
-//!   light is a placeholder, so that a Matter controller has a device to
-//!   control.
+//! - Endpoint 1: not used.
 //! - Endpoints 2 to 6: a Generic Switch for each button, in the order centre,
-//!   up, down, left and right (`logic::shell::endpoint_id`). Each switch
-//!   sends the Switch events `InitialPress`, `LongPress`, `ShortRelease` and
-//!   `LongRelease`, and reports its position in the `CurrentPosition`
-//!   attribute.
+//!   up, down, left and right. Each switch sends the Switch events
+//!   `InitialPress`, `LongPress`, `ShortRelease` and `LongRelease`, and
+//!   reports its position in the `CurrentPosition` attribute.
+//! - Endpoints 7 and 8: a Generic Switch for each direction of the wheel,
+//!   clockwise and anticlockwise. Each switch is an action switch. It sends
+//!   only `MultiPressComplete`, with the number of detents in a batch. It
+//!   does not send `InitialPress`, which the Matter specification makes
+//!   mandatory, to save airtime.
 //!
 //! The Crux core (`shared`) decides the Switch events. Each button task
-//! removes the bounce and sends the contact changes to [`CONTACTS`]. The run
-//! hook of [`CoreLoop`] gives them to the core, runs the timers of the core,
-//! and does the jobs that the core gives: it writes [`POSITIONS`] and emits
-//! the Switch events.
+//! removes the bounce and sends the contact changes to [`INPUTS`]. The wheel
+//! task sends each detent to [`INPUTS`]. The run hook of [`CoreLoop`] gives
+//! the inputs to the core, runs the timers of the core, and does the jobs
+//! that the core gives: it writes [`POSITIONS`] and emits the Switch events.
 //!
 //! The firmware keeps its Matter state and its Thread state in the NVS
 //! partition of the flash. After a reset, the device joins Thread again
@@ -24,8 +27,7 @@
 //! commissioning window.
 //!
 //! The firmware also writes one log line for each press and release of the
-//! five buttons and for each detent of the wheel. The wheel sends no Matter
-//! events yet.
+//! five buttons, for each detent of the wheel and for each Switch event.
 //!
 //! Wiring (all on header J1; COMA and COMB go to GND):
 //!
@@ -74,24 +76,22 @@ use log::{info, warn};
 use logic::quadrature::{Decoder, Step};
 use logic::shell::{Job, Shell, endpoint_id};
 use rs_matter_embassy::matter::crypto::{Crypto, Rng, default_crypto};
-use rs_matter_embassy::matter::dm::clusters::app::on_off::test::TestOnOffDeviceLogic;
-use rs_matter_embassy::matter::dm::clusters::app::on_off::{self, OnOffHooks};
 use rs_matter_embassy::matter::dm::clusters::basic_info::BasicInfoConfig;
 use rs_matter_embassy::matter::dm::clusters::decl::switch::{
     self, ClusterHandler as _, Feature as SwitchFeature,
 };
 use rs_matter_embassy::matter::dm::clusters::desc::{self, ClusterHandler as _};
+use rs_matter_embassy::matter::dm::devices::DEV_TYPE_GENERIC_SWITCH;
 use rs_matter_embassy::matter::dm::devices::test::{
     DAC_PRIVKEY, TEST_BASIC_COMM, TEST_DEV_ATT, TEST_DEV_DET,
 };
-use rs_matter_embassy::matter::dm::devices::{DEV_TYPE_GENERIC_SWITCH, DEV_TYPE_ON_OFF_LIGHT};
 use rs_matter_embassy::matter::dm::endpoints::ROOT_ENDPOINT_ID;
 use rs_matter_embassy::matter::dm::{
     Async, AsyncHandler, Cluster, Dataver, EmptyHandler, Endpoint, Handler, HandlerContext,
     MatchContext, Node, NonBlockingHandler, ReadContext, ReadReply,
 };
 use rs_matter_embassy::matter::error::{Error, ErrorCode};
-use rs_matter_embassy::matter::persist::{KvBlobStore, VENDOR_KEYS_START};
+use rs_matter_embassy::matter::persist::KvBlobStore;
 use rs_matter_embassy::matter::utils::init::InitMaybeUninit;
 use rs_matter_embassy::matter::utils::sync::MaybeSend;
 use rs_matter_embassy::matter::{BasicCommData, clusters, devices, root_endpoint, with};
@@ -101,7 +101,8 @@ use rs_matter_embassy::stack::MatterStack;
 use rs_matter_embassy::stack::wireless::BTP_BUMP_SIZE;
 use rs_matter_embassy::wireless::esp::EspThreadRadio;
 use rs_matter_embassy::wireless::{EmbassyThread, EmbassyThreadNetwork};
-use shared::{Button, Contact, Event, SwitchEmit, SwitchEvent};
+use shared::features::wheel::MAX_PRESSES;
+use shared::{Button, Contact, Direction, Event, Switch, SwitchEmit, SwitchEvent};
 use tinyrlibc as _;
 
 extern crate alloc;
@@ -144,12 +145,14 @@ const QUARTERS_PER_DETENT: i8 = 2;
 /// The wiring makes the decoder count clockwise turns as anticlockwise.
 const REVERSE: bool = true;
 
-/// The light endpoint. Endpoint 0 is the root endpoint.
-const LIGHT_ENDPOINT_ID: u16 = 1;
-
-/// The contact changes from the button tasks to the core, after the bounce
-/// is removed. Each change has the time of the edge in milliseconds.
-static CONTACTS: Channel<CriticalSectionRawMutex, (Button, Contact, u64), 16> = Channel::new();
+/// The inputs from the button tasks and the wheel task to the core: the
+/// contact changes after the bounce is removed, and the detents. Each input
+/// has its time in milliseconds.
+///
+/// A fast turn of the wheel can fill the queue while the Matter stack works.
+/// A lost detent changes only a count, but a lost contact change can leave a
+/// button down. Thus the queue is large.
+static INPUTS: Channel<CriticalSectionRawMutex, (Event, u64), 64> = Channel::new();
 
 /// The position of each button, in the order of [`Button::ALL`]: 0 if the
 /// button is up, 1 if it is down. [`CoreLoop`] writes it at each render of
@@ -209,13 +212,6 @@ async fn main(spawner: Spawner) {
             &TEST_DEV_ATT,
         ));
 
-    let on_off = on_off::OnOffHandler::new_standalone(
-        Dataver::new_rand(&mut weak_rand),
-        LIGHT_ENDPOINT_ID,
-        VENDOR_KEYS_START + 0x10,
-        TestOnOffDeviceLogic::new(false),
-    );
-
     let handler = EmptyHandler
         // The root endpoint clusters that the application supplies. The stack
         // adds the network clusters, because only the stack knows the state
@@ -229,32 +225,32 @@ async fn main(spawner: Spawner) {
             )),
         )
         .chain(
-            |e, c| e == LIGHT_ENDPOINT_ID && c == TestOnOffDeviceLogic::CLUSTER.id,
-            Async(on_off::HandlerAdaptor(&on_off)),
+            |e, _| e == endpoint_id(Switch::Button(Button::Centre)),
+            button_handlers(Button::Centre, &mut weak_rand),
         )
         .chain(
-            |e, c| e == LIGHT_ENDPOINT_ID && c == desc::DescHandler::CLUSTER.id,
-            Async(desc::DescHandler::new(Dataver::new_rand(&mut weak_rand)).adapt()),
+            |e, _| e == endpoint_id(Switch::Button(Button::Up)),
+            button_handlers(Button::Up, &mut weak_rand),
         )
         .chain(
-            |e, _| e == endpoint_id(Button::Centre),
-            switch_handlers(Button::Centre, &mut weak_rand),
+            |e, _| e == endpoint_id(Switch::Button(Button::Down)),
+            button_handlers(Button::Down, &mut weak_rand),
         )
         .chain(
-            |e, _| e == endpoint_id(Button::Up),
-            switch_handlers(Button::Up, &mut weak_rand),
+            |e, _| e == endpoint_id(Switch::Button(Button::Left)),
+            button_handlers(Button::Left, &mut weak_rand),
         )
         .chain(
-            |e, _| e == endpoint_id(Button::Down),
-            switch_handlers(Button::Down, &mut weak_rand),
+            |e, _| e == endpoint_id(Switch::Button(Button::Right)),
+            button_handlers(Button::Right, &mut weak_rand),
         )
         .chain(
-            |e, _| e == endpoint_id(Button::Left),
-            switch_handlers(Button::Left, &mut weak_rand),
+            |e, _| e == endpoint_id(Switch::Wheel(Direction::Clockwise)),
+            wheel_handlers(&mut weak_rand),
         )
         .chain(
-            |e, _| e == endpoint_id(Button::Right),
-            switch_handlers(Button::Right, &mut weak_rand),
+            |e, _| e == endpoint_id(Switch::Wheel(Direction::Anticlockwise)),
+            wheel_handlers(&mut weak_rand),
         )
         // This handler serves no cluster. Only its `run` hook is used.
         .chain(|_, _| false, Async(CoreLoop::start()));
@@ -317,38 +313,36 @@ const BASIC_INFO: BasicInfoConfig = BasicInfoConfig {
     ..TEST_DEV_DET
 };
 
-/// A Generic Switch endpoint for `button`: the Descriptor and Switch
-/// clusters.
+/// A Generic Switch endpoint for `switch`: the Descriptor cluster and the
+/// Switch cluster of `handler`.
 macro_rules! switch_endpoint {
-    ($button:expr) => {
+    ($switch:expr, $handler:ty) => {
         Endpoint::new(
-            endpoint_id($button),
+            endpoint_id($switch),
             devices!(DEV_TYPE_GENERIC_SWITCH),
-            clusters!(desc::DescHandler::CLUSTER, SwitchHandler::CLUSTER),
+            clusters!(desc::DescHandler::CLUSTER, <$handler>::CLUSTER),
         )
     };
 }
 
-/// The Matter node: the root endpoint, the light and the five switches.
+/// The Matter node: the root endpoint, the five button switches and the two
+/// wheel switches. Endpoint 1 is not used.
 const NODE: Node = Node {
     endpoints: &[
         root_endpoint!(thread, thread_diag(mle_counts, mac_counts)),
-        Endpoint::new(
-            LIGHT_ENDPOINT_ID,
-            devices!(DEV_TYPE_ON_OFF_LIGHT),
-            clusters!(desc::DescHandler::CLUSTER, TestOnOffDeviceLogic::CLUSTER),
-        ),
-        switch_endpoint!(Button::Centre),
-        switch_endpoint!(Button::Up),
-        switch_endpoint!(Button::Down),
-        switch_endpoint!(Button::Left),
-        switch_endpoint!(Button::Right),
+        switch_endpoint!(Switch::Button(Button::Centre), SwitchHandler),
+        switch_endpoint!(Switch::Button(Button::Up), SwitchHandler),
+        switch_endpoint!(Switch::Button(Button::Down), SwitchHandler),
+        switch_endpoint!(Switch::Button(Button::Left), SwitchHandler),
+        switch_endpoint!(Switch::Button(Button::Right), SwitchHandler),
+        switch_endpoint!(Switch::Wheel(Direction::Clockwise), WheelHandler),
+        switch_endpoint!(Switch::Wheel(Direction::Anticlockwise), WheelHandler),
     ],
 };
 
 /// Returns the handlers of the Generic Switch endpoint of `button`: the
 /// Descriptor and Switch clusters. The caller matches the endpoint.
-fn switch_handlers<R: Rng>(button: Button, rand: &mut R) -> impl AsyncHandler + use<R> {
+fn button_handlers<R: Rng>(button: Button, rand: &mut R) -> impl AsyncHandler + use<R> {
     EmptyHandler
         .chain(
             |_, c| c == desc::DescHandler::CLUSTER.id,
@@ -410,17 +404,80 @@ impl switch::ClusterHandler for SwitchHandler {
     }
 }
 
+/// Returns the handlers of a Generic Switch endpoint of the wheel: the
+/// Descriptor and Switch clusters. The caller matches the endpoint.
+fn wheel_handlers<R: Rng>(rand: &mut R) -> impl AsyncHandler + use<R> {
+    EmptyHandler
+        .chain(
+            |_, c| c == desc::DescHandler::CLUSTER.id,
+            Async(desc::DescHandler::new(Dataver::new_rand(rand)).adapt()),
+        )
+        .chain(
+            |_, c| c == WheelHandler::CLUSTER.id,
+            Async(switch::HandlerAdaptor(WheelHandler {
+                dataver: Dataver::new_rand(rand),
+            })),
+        )
+}
+
+/// The Switch cluster of one direction of the wheel.
+///
+/// The switch is an action switch (AS) with multi-press (MSM). It sends only
+/// `MultiPressComplete`, with the number of detents in a batch. It does not
+/// send `InitialPress`, to save airtime. This is a deliberate difference
+/// from the Matter specification, which makes `InitialPress` mandatory.
+///
+/// The Switch cluster does not allow the release feature (MSR) together with
+/// AS. A detent does not hold the switch down, so `CurrentPosition` is
+/// always 0.
+struct WheelHandler {
+    dataver: Dataver,
+}
+
+impl switch::ClusterHandler for WheelHandler {
+    /// A momentary action switch with multi-press. `MultiPressMax` is
+    /// optional in the cluster, so the attribute list adds it.
+    const CLUSTER: Cluster<'static> = switch::FULL_CLUSTER
+        .with_features(
+            SwitchFeature::MOMENTARY_SWITCH
+                .union(SwitchFeature::MOMENTARY_SWITCH_MULTI_PRESS)
+                .union(SwitchFeature::ACTION_SWITCH)
+                .bits(),
+        )
+        .with_attrs(with!(required; switch::AttributeId::MultiPressMax));
+
+    fn dataver(&self) -> u32 {
+        self.dataver.get()
+    }
+
+    fn dataver_changed(&self) {
+        self.dataver.changed();
+    }
+
+    fn number_of_positions(&self, _ctx: impl ReadContext) -> Result<u8, Error> {
+        Ok(2)
+    }
+
+    fn current_position(&self, _ctx: impl ReadContext) -> Result<u8, Error> {
+        Ok(0)
+    }
+
+    fn multi_press_max(&self, _ctx: impl ReadContext) -> Result<u8, Error> {
+        Ok(MAX_PRESSES)
+    }
+}
+
 /// Runs the Crux core.
 ///
 /// The handler owns the [`Shell`], and thus the core. It serves no cluster.
-/// Its `run` hook gives the contact changes from [`CONTACTS`] to the core,
+/// Its `run` hook gives the inputs from [`INPUTS`] to the core,
 /// answers the timers of the core when they are due, and does the jobs.
 ///
 /// The Matter stack can stop the `run` hook and start it again. For example,
 /// the stack runs one interaction model while it commissions over BLE, and a
 /// new one when it is on Thread. The shell is in the handler, not in the future of
-/// the hook, so the core and its timers stay. The contact changes wait in
-/// [`CONTACTS`] while the hook does not run.
+/// the hook, so the core and its timers stay. The inputs wait in [`INPUTS`]
+/// while the hook does not run.
 struct CoreLoop {
     shell: RefCell<Shell>,
 }
@@ -445,16 +502,16 @@ impl CoreLoop {
             let jobs = self.shell.borrow_mut().expire(now_ms());
             do_jobs(&ctx, jobs);
             let next_due = self.shell.borrow().next_due();
-            let change = if let Some(due) = next_due {
-                match select(CONTACTS.receive(), Timer::at(Instant::from_millis(due))).await {
-                    Either::First(change) => Some(change),
+            let input = if let Some(due) = next_due {
+                match select(INPUTS.receive(), Timer::at(Instant::from_millis(due))).await {
+                    Either::First(input) => Some(input),
                     Either::Second(()) => None,
                 }
             } else {
-                Some(CONTACTS.receive().await)
+                Some(INPUTS.receive().await)
             };
-            if let Some((button, contact, at_ms)) = change {
-                let jobs = self.shell.borrow_mut().contact(button, contact, at_ms);
+            if let Some((event, at_ms)) = input {
+                let jobs = self.shell.borrow_mut().input(event, at_ms);
                 do_jobs(&ctx, jobs);
             }
         }
@@ -492,7 +549,7 @@ fn do_jobs(ctx: &impl HandlerContext, jobs: impl IntoIterator<Item = Job>) {
             Job::Moved { button, position } => {
                 POSITIONS[button.index()].store(position, Ordering::Relaxed);
                 ctx.notify_attr_changed(
-                    endpoint_id(button),
+                    endpoint_id(Switch::Button(button)),
                     SwitchHandler::CLUSTER.id,
                     switch::AttributeId::CurrentPosition as _,
                 );
@@ -502,10 +559,10 @@ fn do_jobs(ctx: &impl HandlerContext, jobs: impl IntoIterator<Item = Job>) {
     }
 }
 
-/// Emits a Switch event on the endpoint of its button.
+/// Emits a Switch event on the endpoint of its switch.
 fn emit_switch_event(ctx: &impl HandlerContext, emit: SwitchEmit) {
-    let SwitchEmit { button, event } = emit;
-    let endpoint_id = endpoint_id(button);
+    let SwitchEmit { switch, event } = emit;
+    let endpoint_id = endpoint_id(switch);
     let result = match event {
         SwitchEvent::InitialPress => {
             switch::InitialPress::emit_for(ctx, endpoint_id, |b| b.new_position(1)?.end())
@@ -518,6 +575,13 @@ fn emit_switch_event(ctx: &impl HandlerContext, emit: SwitchEmit) {
         }
         SwitchEvent::LongRelease => {
             switch::LongRelease::emit_for(ctx, endpoint_id, |b| b.previous_position(1)?.end())
+        }
+        SwitchEvent::MultiPressComplete { count } => {
+            switch::MultiPressComplete::emit_for(ctx, endpoint_id, |b| {
+                b.previous_position(1)?
+                    .total_number_of_presses_counted(count)?
+                    .end()
+            })
         }
     };
     match result {
@@ -583,15 +647,18 @@ fn pull_up(pin: AnyPin<'static>) -> Input<'static> {
     Input::new(pin, InputConfig::default().with_pull(Pull::Up))
 }
 
-/// Sends each change of the contact of one button to [`CONTACTS`], and logs
+/// Sends each change of the contact of one button to [`INPUTS`], and logs
 /// it with the time held.
 ///
 /// If the queue is full, the task drops the change and logs a warning.
 #[embassy_executor::task(pool_size = 5)]
 async fn button_task(button: Button, mut input: Input<'static>) {
     let send = |contact: Contact| {
-        if CONTACTS.try_send((button, contact, now_ms())).is_err() {
-            warn!("{button:?}: the contact queue is full, so a change is lost");
+        if INPUTS
+            .try_send((Event::Button { button, contact }, now_ms()))
+            .is_err()
+        {
+            warn!("{button:?}: the input queue is full, so a change is lost");
         }
     };
     loop {
@@ -622,24 +689,30 @@ async fn wait_stable(input: &mut Input<'static>, level: Level) {
     }
 }
 
-/// Logs each detent of the wheel, with a running position.
+/// Sends each detent of the wheel to [`INPUTS`] with its time, and logs it.
+/// The task corrects the direction for the wiring ([`REVERSE`]).
+///
+/// If the queue is full, the task drops the detent and logs a warning.
 #[embassy_executor::task]
 async fn wheel(mut a: Input<'static>, mut b: Input<'static>) {
     let mut decoder = Decoder::new(a.is_high(), b.is_high(), QUARTERS_PER_DETENT);
-    let mut position: i32 = 0;
     loop {
         select(a.wait_for_any_edge(), b.wait_for_any_edge()).await;
-        let delta = match (decoder.update(a.is_high(), b.is_high()), REVERSE) {
+        let direction = match (decoder.update(a.is_high(), b.is_high()), REVERSE) {
             (None, _) => continue,
-            (Some(Step::Clockwise), false) | (Some(Step::Anticlockwise), true) => 1,
-            (Some(Step::Anticlockwise), false) | (Some(Step::Clockwise), true) => -1,
+            (Some(Step::Clockwise), false) | (Some(Step::Anticlockwise), true) => {
+                Direction::Clockwise
+            }
+            (Some(Step::Anticlockwise), false) | (Some(Step::Clockwise), true) => {
+                Direction::Anticlockwise
+            }
         };
-        position += delta;
-        let direction = if delta > 0 {
-            "clockwise"
-        } else {
-            "anticlockwise"
-        };
-        info!("wheel: {direction}, position {position}");
+        info!("wheel: {direction:?}");
+        if INPUTS
+            .try_send((Event::Wheel(direction), now_ms()))
+            .is_err()
+        {
+            warn!("wheel: the input queue is full, so a detent is lost");
+        }
     }
 }

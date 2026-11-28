@@ -3,3 +3,4 @@
 //! the command of the app.
 
 pub mod buttons;
+pub mod wheel;

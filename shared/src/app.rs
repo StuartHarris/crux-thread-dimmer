@@ -4,7 +4,10 @@
 use crux_core::{App, Command, macros::effect, render::RenderOperation, render::render};
 use crux_time::operation as time;
 
-use crate::{capabilities::switch::SwitchEmit, features::buttons};
+use crate::{
+    capabilities::switch::SwitchEmit,
+    features::{buttons, wheel},
+};
 
 /// A button of the ANO wheel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +39,15 @@ impl Button {
     }
 }
 
+/// The direction of a detent of the wheel, as the user sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// A clockwise turn.
+    Clockwise,
+    /// An anticlockwise turn.
+    Anticlockwise,
+}
+
 /// The state of a button contact, after the shell removed the bounce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Contact {
@@ -53,8 +65,8 @@ pub enum Contact {
 pub enum Event {
     /// The shell has started. The core does nothing until it gets this event.
     ///
-    /// A second `Start` forgets the presses that are in progress, and sends
-    /// no Switch event for them.
+    /// A second `Start` forgets the presses and the batch of detents that
+    /// are in progress, and sends no Switch event for them.
     Start,
     /// The contact of a button changed. Refer to
     /// [`buttons`](crate::features::buttons).
@@ -67,10 +79,19 @@ pub enum Event {
         /// The new state of the contact.
         contact: Contact,
     },
+    /// The wheel turned one detent in a direction. Refer to
+    /// [`wheel`](crate::features::wheel).
+    ///
+    /// The shell sends one event for each detent. The shell corrects the
+    /// direction for the wiring.
+    Wheel(Direction),
 
     /// The internal events of the buttons feature. The core makes them from
     /// its long-press timers. The shell never sends them.
     Buttons(buttons::Event),
+    /// The internal events of the wheel feature. The core makes them from the
+    /// timers of a batch of detents. The shell never sends them.
+    Batch(wheel::Event),
 }
 
 /// The effects that the core asks the shell to do.
@@ -80,13 +101,14 @@ pub enum Effect {
     /// Ask the shell to read the view model again, because the position of a
     /// button changed.
     Render(RenderOperation),
-    /// Emit a Matter Switch event for a button: a press, a long press or a
-    /// release.
+    /// Emit a Matter Switch event: a press, a long press or a release of a
+    /// button, or the end of a batch of detents of the wheel.
     SwitchEmit(SwitchEmit),
-    /// Start the long-press timer of a button.
+    /// Start the long-press timer of a button, or a timer of a batch of
+    /// detents.
     TimeNotifyAfter(time::NotifyAfter),
     /// Clear the long-press timer of a button that opened before the
-    /// long-press time.
+    /// long-press time, or a timer of a batch that ended.
     TimeClear(time::ClearTimer),
 }
 
@@ -100,6 +122,8 @@ pub enum Model {
     Running {
         /// The state of the buttons.
         buttons: buttons::State,
+        /// The state of the wheel.
+        wheel: wheel::State,
     },
 }
 
@@ -124,7 +148,7 @@ impl From<&Model> for ViewModel {
     fn from(model: &Model) -> Self {
         match model {
             Model::Idle => Self::default(),
-            Model::Running { buttons } => Self {
+            Model::Running { buttons, .. } => Self {
                 positions: Button::ALL.map(|button| buttons.position(button)),
             },
         }
@@ -148,7 +172,9 @@ impl App for Dimmer {
         match event {
             Event::Start => start(model),
             Event::Button { button, contact } => buttons::contact(button, contact, model),
+            Event::Wheel(direction) => wheel::detent(direction, model),
             Event::Buttons(event) => buttons::update(event, model),
+            Event::Batch(event) => wheel::update(event, model),
         }
     }
 
@@ -157,11 +183,14 @@ impl App for Dimmer {
     }
 }
 
-/// Starts the core, or starts it again. Each button is up.
+/// Starts the core, or starts it again. Each button is up, and no batch of
+/// detents is in progress.
 fn start(model: &mut Model) -> Cmd {
     buttons::reset(model);
+    wheel::reset(model);
     *model = Model::Running {
         buttons: buttons::State::default(),
+        wheel: wheel::State::default(),
     };
     render()
 }
