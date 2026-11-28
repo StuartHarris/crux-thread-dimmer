@@ -21,6 +21,10 @@ bench = false
 
 [dependencies]
 logic = { path = "logic", package = "firmware-logic" }
+shared = { path = "../shared", default-features = false }
+# Without std, the locks in crux_core are critical sections. esp-hal provides
+# the implementation of `critical-section`.
+crux_core = { git = "https://github.com/redbadger/crux", branch = "spike/no-std", default-features = false, features = ["critical-section"] }
 
 # The Matter stack, at the revision that was reviewed on 2026-11-28.
 # `Cargo.lock` pins the other dependencies to the reviewed revisions.

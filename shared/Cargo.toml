@@ -9,10 +9,11 @@ license.workspace = true
 [features]
 default = ["std"]
 # On by default. Turn it off to build the core for the device.
-std = ["crux_core/std"]
+std = ["crux_core/std", "crux_time/std"]
 
 [dependencies]
 crux_core.workspace = true
+crux_time.workspace = true
 
 [dev-dependencies]
 crux_core = { workspace = true, features = ["testing"] }

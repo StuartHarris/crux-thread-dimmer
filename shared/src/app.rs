@@ -1,44 +1,142 @@
-//! The root of the app: the events, the model, the view model and the effects.
+//! The root of the app: the events, the effects, the model, the view model
+//! and the dispatch to the features.
 
 use crux_core::{App, Command, macros::effect, render::RenderOperation, render::render};
+use crux_time::operation as time;
 
-/// The dimmer app. It has no state of its own: the [`Model`] holds the state.
-#[derive(Default)]
-pub struct Dimmer;
+use crate::{capabilities::switch::SwitchEmit, features::buttons};
 
-/// The events that a shell sends to the core.
+/// A button of the ANO wheel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Button {
+    /// The button in the centre of the wheel.
+    Centre,
+    /// The button at the top of the wheel.
+    Up,
+    /// The button at the bottom of the wheel.
+    Down,
+    /// The button at the left of the wheel.
+    Left,
+    /// The button at the right of the wheel.
+    Right,
+}
+
+impl Button {
+    /// The number of buttons.
+    pub const COUNT: usize = 5;
+
+    /// All the buttons, in the order of [`Button::index`].
+    pub const ALL: [Self; Self::COUNT] =
+        [Self::Centre, Self::Up, Self::Down, Self::Left, Self::Right];
+
+    /// Returns the position of the button in [`Button::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// The state of a button contact, after the shell removed the bounce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Contact {
+    /// The contact is closed: the button is down.
+    Closed,
+    /// The contact is open: the button is up.
+    Open,
+}
+
+/// The events of the core.
+///
+/// The shell sends the public variants. The core makes the wrapper variant
+/// at the end from the answers to its effects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// The shell has started. The core does nothing until it gets this event.
+    ///
+    /// A second `Start` forgets the presses that are in progress, and sends
+    /// no Switch event for them.
     Start,
+    /// The contact of a button changed. Refer to
+    /// [`buttons`](crate::features::buttons).
+    ///
+    /// The shell removes the bounce, and sends each change once. The core
+    /// ignores a contact that did not change.
+    Button {
+        /// The button.
+        button: Button,
+        /// The new state of the contact.
+        contact: Contact,
+    },
+
+    /// The internal events of the buttons feature. The core makes them from
+    /// its long-press timers. The shell never sends them.
+    Buttons(buttons::Event),
 }
 
-/// The state of the core. It is an enum, so that each state holds only its own data.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+/// The effects that the core asks the shell to do.
+#[effect]
+#[derive(Debug)]
+pub enum Effect {
+    /// Ask the shell to read the view model again, because the position of a
+    /// button changed.
+    Render(RenderOperation),
+    /// Emit a Matter Switch event for a button: a press, a long press or a
+    /// release.
+    SwitchEmit(SwitchEmit),
+    /// Start the long-press timer of a button.
+    TimeNotifyAfter(time::NotifyAfter),
+    /// Clear the long-press timer of a button that opened before the
+    /// long-press time.
+    TimeClear(time::ClearTimer),
+}
+
+/// The state of the core.
+#[derive(Debug, Default)]
 pub enum Model {
     /// The core has not got the `Start` event yet.
     #[default]
     Idle,
     /// The core has got the `Start` event.
-    Running,
+    Running {
+        /// The state of the buttons.
+        buttons: buttons::State,
+    },
 }
 
 /// The data that a shell shows or uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ViewModel {
-    /// The core is not running.
-    Idle,
-    /// The core is running.
-    Running,
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ViewModel {
+    /// The position of each button, in the order of [`Button::ALL`].
+    positions: [u8; Button::COUNT],
 }
 
-/// The requests that the core makes to the shell.
-#[effect]
-#[derive(Debug)]
-pub enum Effect {
-    /// Ask the shell to read the view model again.
-    Render(RenderOperation),
+impl ViewModel {
+    /// Returns the position of `button`, for the `CurrentPosition` attribute
+    /// of the Switch cluster. The value is 0 if the button is up, and 1 if it
+    /// is down. Before `Start`, each button is at 0.
+    #[must_use]
+    pub const fn position(self, button: Button) -> u8 {
+        self.positions[button.index()]
+    }
 }
+
+impl From<&Model> for ViewModel {
+    fn from(model: &Model) -> Self {
+        match model {
+            Model::Idle => Self::default(),
+            Model::Running { buttons } => Self {
+                positions: Button::ALL.map(|button| buttons.position(button)),
+            },
+        }
+    }
+}
+
+/// The command type of the app.
+pub type Cmd = Command<Effect, Event>;
+
+/// The dimmer app. It has no state of its own: the [`Model`] holds the state.
+#[derive(Default)]
+pub struct Dimmer;
 
 impl App for Dimmer {
     type Event = Event;
@@ -46,21 +144,26 @@ impl App for Dimmer {
     type ViewModel = ViewModel;
     type Effect = Effect;
 
-    fn update(&self, event: Event, model: &mut Model) -> Command<Effect, Event> {
+    fn update(&self, event: Event, model: &mut Model) -> Cmd {
         match event {
-            Event::Start => {
-                *model = Model::Running;
-                render()
-            }
+            Event::Start => start(model),
+            Event::Button { button, contact } => buttons::contact(button, contact, model),
+            Event::Buttons(event) => buttons::update(event, model),
         }
     }
 
     fn view(&self, model: &Model) -> ViewModel {
-        match model {
-            Model::Idle => ViewModel::Idle,
-            Model::Running => ViewModel::Running,
-        }
+        model.into()
     }
+}
+
+/// Starts the core, or starts it again. Each button is up.
+fn start(model: &mut Model) -> Cmd {
+    buttons::reset(model);
+    *model = Model::Running {
+        buttons: buttons::State::default(),
+    };
+    render()
 }
 
 #[cfg(test)]
@@ -68,14 +171,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn start_renders_and_runs() {
+    fn start_renders_with_each_button_up() {
         let app = Dimmer;
         let mut model = Model::default();
-        assert_eq!(app.view(&model), ViewModel::Idle);
+        assert_eq!(app.view(&model), ViewModel::default());
 
         app.update(Event::Start, &mut model).expect_only_render();
 
-        assert_eq!(model, Model::Running);
-        assert_eq!(app.view(&model), ViewModel::Running);
+        assert!(matches!(model, Model::Running { .. }));
+        let view = app.view(&model);
+        for button in Button::ALL {
+            assert_eq!(view.position(button), 0);
+        }
+    }
+
+    #[test]
+    fn the_index_is_the_position_in_all() {
+        for (index, button) in Button::ALL.into_iter().enumerate() {
+            assert_eq!(button.index(), index);
+        }
     }
 }
