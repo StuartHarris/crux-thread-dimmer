@@ -1,0 +1,6 @@
+# The Matter stack needs `build-std`, which only a nightly toolchain has.
+# The reviewed build used rustc 1.102.0-nightly (6c709eb42 2026-11-25).
+[toolchain]
+channel = "nightly"
+components = ["rust-src", "llvm-tools"]
+targets = ["riscv32imac-unknown-none-elf"]

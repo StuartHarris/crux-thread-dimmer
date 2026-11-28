@@ -1,0 +1,7 @@
+# The root workspace (core and firmware logic). The firmware has its own
+# toolchain file, because it needs a nightly toolchain for `build-std`.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+# The device target. The check that the core builds without std uses it.
+targets = ["riscv32imac-unknown-none-elf"]

@@ -1,0 +1,45 @@
+# Recipes for the firmware. They need the nightly toolchain, `cmake`, `llvm`
+# and `espflash`. The Matter stack compiles C code, so each recipe puts the
+# tools of `llvm` on the path.
+# The tests of the firmware logic run on the host: `just test-firmware` in the
+# root directory.
+
+set shell := ["bash", "-c"]
+
+chip := "esp32h2"
+env := 'export PATH=/opt/homebrew/opt/llvm/bin:$PATH LIBCLANG_PATH=/opt/homebrew/opt/llvm/lib'
+
+default: build
+
+# Build the firmware (release)
+build:
+    @echo '{{ style("command") }}build:{{ NORMAL }}'
+    {{ env }} && cargo build --release --locked
+
+# Check formatting and types
+check:
+    @echo '{{ style("command") }}check:{{ NORMAL }}'
+    cargo fmt --check
+    {{ env }} && cargo check --release --locked --bins
+
+# Run clippy with the lint settings of the root workspace
+clippy:
+    @echo '{{ style("command") }}clippy:{{ NORMAL }}'
+    {{ env }} && cargo clippy --release --locked --bins -- --no-deps -Dclippy::pedantic -Dclippy::nursery -Dwarnings
+
+# Format the code
+fix:
+    cargo fmt
+
+# Flash the firmware and show the log (connect the USB1 port)
+flash:
+    @echo '{{ style("command") }}flash:{{ NORMAL }}'
+    {{ env }} && cargo run --release --locked
+
+# Show the log of the board without a flash
+monitor:
+    espflash monitor --chip {{ chip }}
+
+# Erase the Matter and Thread state in the `nvs` partition. Do this before the first flash of a new board.
+erase-nvs:
+    espflash erase-region 0x9000 0x6000
