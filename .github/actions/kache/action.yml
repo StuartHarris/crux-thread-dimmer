@@ -1,0 +1,25 @@
+name: Kache
+description: >
+  Install kache as the Rust compiler wrapper, and keep its store in the
+  GitHub Actions cache.
+
+# This action follows `.github/actions/kache` of the Crux repository, without
+# the shared store in R2.
+
+inputs:
+  manifest-key:
+    description: >
+      A name that is unique to the job. Kache records the build manifest under
+      this name, so each job prefetches only what it built the last time.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: kunobi-ninja/kache-action@v1
+      with:
+        # renovate: datasource=github-releases depName=kunobi-ninja/kache
+        version: v2.4.0
+        github-cache: true
+        manifest-key: ${{ inputs.manifest-key }}
+        pr-comment: false

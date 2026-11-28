@@ -98,18 +98,25 @@ GPIO22 (Qwiic I2C), GPIO25 (`PWR_SENS`) or GPIO23 and GPIO24 (UART0).
 
 ## Prerequisites
 
-The Matter stack compiles mbedTLS and OpenThread from C source. Install the C
-tools once:
+The Matter stack compiles mbedTLS and OpenThread from C source, so it needs
+`cmake` and `clang`. On macOS, install the tools once:
 
 ```sh
 brew install cmake llvm
-rustup component add llvm-tools --toolchain nightly
 cargo install cargo-nextest espflash --locked
 ```
 
-The host workspace uses the stable toolchain. The firmware uses a nightly
-toolchain (`firmware/rust-toolchain.toml`). To see which tools are missing,
-run `just doctor`.
+On Linux, install `cmake`, `clang` and `libclang-dev` from the package manager
+of your distribution.
+
+The host workspace uses the stable toolchain. The firmware uses a pinned
+nightly toolchain (`firmware/rust-toolchain.toml`). `rustup` installs each
+toolchain, with its components and targets, when you first build. To see
+which tools are missing, run `just doctor`.
+
+The CI workflow (`.github/workflows/ci.yaml`) runs the same recipes on each
+pull request and on each push to `main`. It uses
+[kache](https://github.com/kunobi-ninja/kache) to cache the compiled crates.
 
 ## Build and run
 

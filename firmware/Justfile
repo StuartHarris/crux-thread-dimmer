@@ -1,13 +1,14 @@
-# Recipes for the firmware. They need the nightly toolchain, `cmake`, `llvm`
-# and `espflash`. The Matter stack compiles C code, so each recipe puts the
-# tools of `llvm` on the path.
+# Recipes for the firmware. They need the nightly toolchain, `cmake`, `clang`
+# and `espflash`. The Matter stack compiles C code with clang. On macOS, each
+# recipe puts the tools of the Homebrew `llvm` on the path, if it is installed.
+# On Linux, the clang of the system is used.
 # The tests of the firmware logic run on the host: `just test-firmware` in the
 # root directory.
 
 set shell := ["bash", "-c"]
 
 chip := "esp32h2"
-env := 'export PATH=/opt/homebrew/opt/llvm/bin:$PATH LIBCLANG_PATH=/opt/homebrew/opt/llvm/lib'
+env := 'if [ -d /opt/homebrew/opt/llvm ]; then export PATH=/opt/homebrew/opt/llvm/bin:$PATH LIBCLANG_PATH=/opt/homebrew/opt/llvm/lib; fi'
 
 default: build
 
