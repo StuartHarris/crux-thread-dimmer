@@ -23,3 +23,7 @@ unsafe_code = "forbid"
 [workspace.dependencies]
 # Crux with no_std support, from the `spike/no-std` branch.
 crux_core = { git = "https://github.com/redbadger/crux", branch = "spike/no-std", default-features = false, features = ["crux_macros"] }
+crux_time = { git = "https://github.com/redbadger/crux", branch = "spike/no-std", default-features = false }
+
+# Members opt in to `std`. The firmware logic (`firmware/logic`) must never turn it on.
+shared = { path = "shared", default-features = false }

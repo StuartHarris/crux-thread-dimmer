@@ -3,9 +3,19 @@
 //! The firmware is a Matter device on Thread. It has these endpoints:
 //!
 //! - Endpoint 1: an On/Off light, which is the test device of rs-matter. The
-//!   light is a placeholder, so that Home Assistant has a device to control.
-//! - Endpoint 2: a Generic Switch for the centre button. It sends the Switch
-//!   events `InitialPress`, `LongPress`, `ShortRelease` and `LongRelease`.
+//!   light is a placeholder, so that a Matter controller has a device to
+//!   control.
+//! - Endpoints 2 to 6: a Generic Switch for each button, in the order centre,
+//!   up, down, left and right (`logic::shell::endpoint_id`). Each switch
+//!   sends the Switch events `InitialPress`, `LongPress`, `ShortRelease` and
+//!   `LongRelease`, and reports its position in the `CurrentPosition`
+//!   attribute.
+//!
+//! The Crux core (`shared`) decides the Switch events. Each button task
+//! removes the bounce and sends the contact changes to [`CONTACTS`]. The run
+//! hook of [`CoreLoop`] gives them to the core, runs the timers of the core,
+//! and does the jobs that the core gives: it writes [`POSITIONS`] and emits
+//! the Switch events.
 //!
 //! The firmware keeps its Matter state and its Thread state in the NVS
 //! partition of the flash. After a reset, the device joins Thread again
@@ -14,8 +24,8 @@
 //! commissioning window.
 //!
 //! The firmware also writes one log line for each press and release of the
-//! five buttons and for each detent of the wheel. Only the centre button
-//! sends Matter events.
+//! five buttons and for each detent of the wheel. The wheel sends no Matter
+//! events yet.
 //!
 //! Wiring (all on header J1; COMA and COMB go to GND):
 //!
@@ -38,8 +48,10 @@
 // The executor runs on one core, so its futures need not be `Send`.
 #![allow(clippy::future_not_send)]
 
+use core::cell::RefCell;
 use core::future::Future;
 use core::pin::pin;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use embassy_embedded_hal::adapter::BlockingAsync;
 use embassy_executor::Spawner;
@@ -59,9 +71,9 @@ use esp_hal::ram;
 use esp_hal::timer::timg::TimerGroup;
 use esp_metadata_generated::memory_range;
 use log::{info, warn};
-use logic::button::{Button, SwitchEvent};
 use logic::quadrature::{Decoder, Step};
-use rs_matter_embassy::matter::crypto::{Crypto, default_crypto};
+use logic::shell::{Job, Shell, endpoint_id};
+use rs_matter_embassy::matter::crypto::{Crypto, Rng, default_crypto};
 use rs_matter_embassy::matter::dm::clusters::app::on_off::test::TestOnOffDeviceLogic;
 use rs_matter_embassy::matter::dm::clusters::app::on_off::{self, OnOffHooks};
 use rs_matter_embassy::matter::dm::clusters::basic_info::BasicInfoConfig;
@@ -75,8 +87,8 @@ use rs_matter_embassy::matter::dm::devices::test::{
 use rs_matter_embassy::matter::dm::devices::{DEV_TYPE_GENERIC_SWITCH, DEV_TYPE_ON_OFF_LIGHT};
 use rs_matter_embassy::matter::dm::endpoints::ROOT_ENDPOINT_ID;
 use rs_matter_embassy::matter::dm::{
-    Async, Cluster, Dataver, EmptyHandler, Endpoint, Handler, HandlerContext, MatchContext, Node,
-    NonBlockingHandler, ReadContext, ReadReply,
+    Async, AsyncHandler, Cluster, Dataver, EmptyHandler, Endpoint, Handler, HandlerContext,
+    MatchContext, Node, NonBlockingHandler, ReadContext, ReadReply,
 };
 use rs_matter_embassy::matter::error::{Error, ErrorCode};
 use rs_matter_embassy::matter::persist::{KvBlobStore, VENDOR_KEYS_START};
@@ -89,6 +101,7 @@ use rs_matter_embassy::stack::MatterStack;
 use rs_matter_embassy::stack::wireless::BTP_BUMP_SIZE;
 use rs_matter_embassy::wireless::esp::EspThreadRadio;
 use rs_matter_embassy::wireless::{EmbassyThread, EmbassyThreadNetwork};
+use shared::{Button, Contact, Event, SwitchEmit, SwitchEvent};
 use tinyrlibc as _;
 
 extern crate alloc;
@@ -134,24 +147,15 @@ const REVERSE: bool = true;
 /// The light endpoint. Endpoint 0 is the root endpoint.
 const LIGHT_ENDPOINT_ID: u16 = 1;
 
-/// The Generic Switch endpoint of the centre button.
-const CENTRE_ENDPOINT_ID: u16 = 2;
+/// The contact changes from the button tasks to the core, after the bounce
+/// is removed. Each change has the time of the edge in milliseconds.
+static CONTACTS: Channel<CriticalSectionRawMutex, (Button, Contact, u64), 16> = Channel::new();
 
-/// A press of this length or more is a long press, in milliseconds.
-const LONG_PRESS_MS: u64 = 500;
-
-/// A debounced change of a button contact.
-#[derive(Debug, Clone, Copy)]
-struct Edge {
-    pressed: bool,
-    at_ms: u64,
-}
-
-/// The queue of contact changes from a button task to its switch handler.
-type EdgeQueue = Channel<CriticalSectionRawMutex, Edge, 8>;
-
-/// The contact changes of the centre button.
-static CENTRE_EDGES: EdgeQueue = Channel::new();
+/// The position of each button, in the order of [`Button::ALL`]: 0 if the
+/// button is up, 1 if it is down. [`CoreLoop`] writes it at each render of
+/// the core, and [`SwitchHandler`] reads it for the `CurrentPosition`
+/// attribute.
+static POSITIONS: [AtomicU8; Button::COUNT] = [const { AtomicU8::new(0) }; Button::COUNT];
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -171,11 +175,11 @@ async fn main(spawner: Spawner) {
     spawn_inputs(
         spawner,
         [
-            ("centre", peripherals.GPIO0.into()),
-            ("down", peripherals.GPIO1.into()),
-            ("right", peripherals.GPIO3.into()),
-            ("up", peripherals.GPIO13.into()),
-            ("left", peripherals.GPIO14.into()),
+            (Button::Centre, peripherals.GPIO0.into()),
+            (Button::Down, peripherals.GPIO1.into()),
+            (Button::Right, peripherals.GPIO3.into()),
+            (Button::Up, peripherals.GPIO13.into()),
+            (Button::Left, peripherals.GPIO14.into()),
         ],
         peripherals.GPIO4.into(),
         peripherals.GPIO5.into(),
@@ -233,21 +237,27 @@ async fn main(spawner: Spawner) {
             Async(desc::DescHandler::new(Dataver::new_rand(&mut weak_rand)).adapt()),
         )
         .chain(
-            |e, c| e == CENTRE_ENDPOINT_ID && c == desc::DescHandler::CLUSTER.id,
-            Async(desc::DescHandler::new(Dataver::new_rand(&mut weak_rand)).adapt()),
+            |e, _| e == endpoint_id(Button::Centre),
+            switch_handlers(Button::Centre, &mut weak_rand),
         )
         .chain(
-            |e, c| e == CENTRE_ENDPOINT_ID && c == SwitchHandler::CLUSTER.id,
-            Async(SwitchHandler::new(Dataver::new_rand(&mut weak_rand)).adapt()),
+            |e, _| e == endpoint_id(Button::Up),
+            switch_handlers(Button::Up, &mut weak_rand),
+        )
+        .chain(
+            |e, _| e == endpoint_id(Button::Down),
+            switch_handlers(Button::Down, &mut weak_rand),
+        )
+        .chain(
+            |e, _| e == endpoint_id(Button::Left),
+            switch_handlers(Button::Left, &mut weak_rand),
+        )
+        .chain(
+            |e, _| e == endpoint_id(Button::Right),
+            switch_handlers(Button::Right, &mut weak_rand),
         )
         // This handler serves no cluster. Only its `run` hook is used.
-        .chain(
-            |_, _| false,
-            Async(SwitchEvents {
-                endpoint_id: CENTRE_ENDPOINT_ID,
-                edges: &CENTRE_EDGES,
-            }),
-        );
+        .chain(|_, _| false, Async(CoreLoop::start()));
 
     let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
     let mut flash = Flash::new(peripherals.FLASH, FlashConfig::default()).unwrap();
@@ -307,7 +317,19 @@ const BASIC_INFO: BasicInfoConfig = BasicInfoConfig {
     ..TEST_DEV_DET
 };
 
-/// The Matter node: the root endpoint and the light.
+/// A Generic Switch endpoint for `button`: the Descriptor and Switch
+/// clusters.
+macro_rules! switch_endpoint {
+    ($button:expr) => {
+        Endpoint::new(
+            endpoint_id($button),
+            devices!(DEV_TYPE_GENERIC_SWITCH),
+            clusters!(desc::DescHandler::CLUSTER, SwitchHandler::CLUSTER),
+        )
+    };
+}
+
+/// The Matter node: the root endpoint, the light and the five switches.
 const NODE: Node = Node {
     endpoints: &[
         root_endpoint!(thread, thread_diag(mle_counts, mac_counts)),
@@ -316,26 +338,41 @@ const NODE: Node = Node {
             devices!(DEV_TYPE_ON_OFF_LIGHT),
             clusters!(desc::DescHandler::CLUSTER, TestOnOffDeviceLogic::CLUSTER),
         ),
-        Endpoint::new(
-            CENTRE_ENDPOINT_ID,
-            devices!(DEV_TYPE_GENERIC_SWITCH),
-            clusters!(desc::DescHandler::CLUSTER, SwitchHandler::CLUSTER),
-        ),
+        switch_endpoint!(Button::Centre),
+        switch_endpoint!(Button::Up),
+        switch_endpoint!(Button::Down),
+        switch_endpoint!(Button::Left),
+        switch_endpoint!(Button::Right),
     ],
 };
 
-/// The Switch cluster of a momentary button.
+/// Returns the handlers of the Generic Switch endpoint of `button`: the
+/// Descriptor and Switch clusters. The caller matches the endpoint.
+fn switch_handlers<R: Rng>(button: Button, rand: &mut R) -> impl AsyncHandler + use<R> {
+    EmptyHandler
+        .chain(
+            |_, c| c == desc::DescHandler::CLUSTER.id,
+            Async(desc::DescHandler::new(Dataver::new_rand(rand)).adapt()),
+        )
+        .chain(
+            |_, c| c == SwitchHandler::CLUSTER.id,
+            Async(SwitchHandler::new(Dataver::new_rand(rand), button).adapt()),
+        )
+}
+
+/// The Switch cluster of one momentary button.
 ///
 /// The button has two positions: 0 is released and 1 is pressed. The
-/// cluster always reports position 0. [`SwitchEvents`] sends the presses as
-/// events.
+/// `CurrentPosition` attribute reads the position from [`POSITIONS`].
+/// [`CoreLoop`] sends the presses as events.
 struct SwitchHandler {
     dataver: Dataver,
+    button: Button,
 }
 
 impl SwitchHandler {
-    const fn new(dataver: Dataver) -> Self {
-        Self { dataver }
+    const fn new(dataver: Dataver, button: Button) -> Self {
+        Self { dataver, button }
     }
 
     const fn adapt(self) -> switch::HandlerAdaptor<Self> {
@@ -369,71 +406,62 @@ impl switch::ClusterHandler for SwitchHandler {
     }
 
     fn current_position(&self, _ctx: impl ReadContext) -> Result<u8, Error> {
-        Ok(0)
+        Ok(POSITIONS[self.button.index()].load(Ordering::Relaxed))
     }
 }
 
-/// Sends the Switch events of one button.
+/// Runs the Crux core.
 ///
-/// The `run` hook reads the contact changes from `edges`, gives them to a
-/// [`Button`], and emits the events that it returns on `endpoint_id`.
-struct SwitchEvents {
-    endpoint_id: u16,
-    edges: &'static EdgeQueue,
+/// The handler owns the [`Shell`], and thus the core. It serves no cluster.
+/// Its `run` hook gives the contact changes from [`CONTACTS`] to the core,
+/// answers the timers of the core when they are due, and does the jobs.
+///
+/// The Matter stack can stop the `run` hook and start it again. For example,
+/// the stack runs one interaction model while it commissions over BLE, and a
+/// new one when it is on Thread. The shell is in the handler, not in the future of
+/// the hook, so the core and its timers stay. The contact changes wait in
+/// [`CONTACTS`] while the hook does not run.
+struct CoreLoop {
+    shell: RefCell<Shell>,
 }
 
-impl SwitchEvents {
-    async fn run_events(&self, ctx: impl HandlerContext) -> Result<(), Error> {
-        let mut button = Button::new(LONG_PRESS_MS);
+impl CoreLoop {
+    /// Makes the core and sends it `Event::Start`.
+    fn start() -> Self {
+        let mut shell = Shell::new();
+        // At the start each button is up, as in `POSITIONS`, so the jobs
+        // are empty.
+        let jobs = shell.send(Event::Start, now_ms());
+        if !jobs.is_empty() {
+            warn!("core: the start gave jobs before the Matter stack runs: {jobs:?}");
+        }
+        Self {
+            shell: RefCell::new(shell),
+        }
+    }
+
+    async fn run_core(&self, ctx: impl HandlerContext) -> Result<(), Error> {
         loop {
-            let event = if let Some(deadline) = button.deadline() {
-                let timeout = Timer::at(Instant::from_millis(deadline));
-                match select(self.edges.receive(), timeout).await {
-                    Either::First(edge) => apply(&mut button, edge),
-                    Either::Second(()) => button.expire(Instant::now().as_millis()),
+            let jobs = self.shell.borrow_mut().expire(now_ms());
+            do_jobs(&ctx, jobs);
+            let next_due = self.shell.borrow().next_due();
+            let change = if let Some(due) = next_due {
+                match select(CONTACTS.receive(), Timer::at(Instant::from_millis(due))).await {
+                    Either::First(change) => Some(change),
+                    Either::Second(()) => None,
                 }
             } else {
-                apply(&mut button, self.edges.receive().await)
+                Some(CONTACTS.receive().await)
             };
-            if let Some(event) = event {
-                self.emit(&ctx, event);
+            if let Some((button, contact, at_ms)) = change {
+                let jobs = self.shell.borrow_mut().contact(button, contact, at_ms);
+                do_jobs(&ctx, jobs);
             }
-        }
-    }
-
-    fn emit(&self, ctx: &impl HandlerContext, event: SwitchEvent) {
-        let endpoint_id = self.endpoint_id;
-        let result = match event {
-            SwitchEvent::InitialPress => {
-                switch::InitialPress::emit_for(ctx, endpoint_id, |b| b.new_position(1)?.end())
-            }
-            SwitchEvent::LongPress => {
-                switch::LongPress::emit_for(ctx, endpoint_id, |b| b.new_position(1)?.end())
-            }
-            SwitchEvent::ShortRelease => {
-                switch::ShortRelease::emit_for(ctx, endpoint_id, |b| b.previous_position(1)?.end())
-            }
-            SwitchEvent::LongRelease => {
-                switch::LongRelease::emit_for(ctx, endpoint_id, |b| b.previous_position(1)?.end())
-            }
-        };
-        match result {
-            Ok(number) => info!("endpoint {endpoint_id}: emitted {event:?} (event {number})"),
-            Err(error) => warn!("endpoint {endpoint_id}: could not emit {event:?}: {error:?}"),
         }
     }
 }
 
-/// Gives one contact change to the button.
-const fn apply(button: &mut Button, edge: Edge) -> Option<SwitchEvent> {
-    if edge.pressed {
-        button.press(edge.at_ms)
-    } else {
-        button.release(edge.at_ms)
-    }
-}
-
-impl Handler for SwitchEvents {
+impl Handler for CoreLoop {
     fn read(&self, _ctx: impl ReadContext, _reply: impl ReadReply) -> Result<(), Error> {
         Err(ErrorCode::AttributeNotFound.into())
     }
@@ -441,11 +469,62 @@ impl Handler for SwitchEvents {
     fn bump_dataver(&self, _ctx: impl MatchContext) {}
 
     fn run(&self, ctx: impl HandlerContext) -> impl Future<Output = Result<(), Error>> + MaybeSend {
-        self.run_events(ctx)
+        self.run_core(ctx)
     }
 }
 
-impl NonBlockingHandler for SwitchEvents {}
+impl NonBlockingHandler for CoreLoop {}
+
+/// Returns the time since the start of the device, in milliseconds.
+fn now_ms() -> u64 {
+    Instant::now().as_millis()
+}
+
+/// Does the jobs of the core, in order.
+///
+/// For a new position, the function writes [`POSITIONS`] first, then tells
+/// the Matter stack that the `CurrentPosition` attribute changed. The stack
+/// then changes the data version of the cluster and reports the attribute to
+/// each subscription.
+fn do_jobs(ctx: &impl HandlerContext, jobs: impl IntoIterator<Item = Job>) {
+    for job in jobs {
+        match job {
+            Job::Moved { button, position } => {
+                POSITIONS[button.index()].store(position, Ordering::Relaxed);
+                ctx.notify_attr_changed(
+                    endpoint_id(button),
+                    SwitchHandler::CLUSTER.id,
+                    switch::AttributeId::CurrentPosition as _,
+                );
+            }
+            Job::Emit(emit) => emit_switch_event(ctx, emit),
+        }
+    }
+}
+
+/// Emits a Switch event on the endpoint of its button.
+fn emit_switch_event(ctx: &impl HandlerContext, emit: SwitchEmit) {
+    let SwitchEmit { button, event } = emit;
+    let endpoint_id = endpoint_id(button);
+    let result = match event {
+        SwitchEvent::InitialPress => {
+            switch::InitialPress::emit_for(ctx, endpoint_id, |b| b.new_position(1)?.end())
+        }
+        SwitchEvent::LongPress => {
+            switch::LongPress::emit_for(ctx, endpoint_id, |b| b.new_position(1)?.end())
+        }
+        SwitchEvent::ShortRelease => {
+            switch::ShortRelease::emit_for(ctx, endpoint_id, |b| b.previous_position(1)?.end())
+        }
+        SwitchEvent::LongRelease => {
+            switch::LongRelease::emit_for(ctx, endpoint_id, |b| b.previous_position(1)?.end())
+        }
+    };
+    match result {
+        Ok(number) => info!("endpoint {endpoint_id}: emitted {event:?} (event {number})"),
+        Err(error) => warn!("endpoint {endpoint_id}: could not emit {event:?}: {error:?}"),
+    }
+}
 
 /// Returns a key-value store on the NVS partition of the flash.
 fn persistent_store<'a>(
@@ -490,13 +569,12 @@ async fn wait_reset_hold(mut pin: Input<'_>) {
 /// Starts one task for each button and one task for the wheel.
 fn spawn_inputs(
     spawner: Spawner,
-    buttons: [(&'static str, AnyPin<'static>); 5],
+    buttons: [(Button, AnyPin<'static>); Button::COUNT],
     wheel_a: AnyPin<'static>,
     wheel_b: AnyPin<'static>,
 ) {
-    for (name, pin) in buttons {
-        let edges = (name == "centre").then_some(&CENTRE_EDGES);
-        spawner.spawn(button(name, pull_up(pin), edges).expect("spawn a button task"));
+    for (button, pin) in buttons {
+        spawner.spawn(button_task(button, pull_up(pin)).expect("spawn a button task"));
     }
     spawner.spawn(wheel(pull_up(wheel_a), pull_up(wheel_b)).expect("spawn the wheel task"));
 }
@@ -505,32 +583,28 @@ fn pull_up(pin: AnyPin<'static>) -> Input<'static> {
     Input::new(pin, InputConfig::default().with_pull(Pull::Up))
 }
 
-/// Logs each press and release of one button, with the time held.
+/// Sends each change of the contact of one button to [`CONTACTS`], and logs
+/// it with the time held.
 ///
-/// If `edges` is a queue, the task also sends each press and release to it.
 /// If the queue is full, the task drops the change and logs a warning.
 #[embassy_executor::task(pool_size = 5)]
-async fn button(name: &'static str, mut input: Input<'static>, edges: Option<&'static EdgeQueue>) {
-    let send = |pressed: bool, at: Instant| {
-        let edge = Edge {
-            pressed,
-            at_ms: at.as_millis(),
-        };
-        if let Some(Err(_)) = edges.map(|queue| queue.try_send(edge)) {
-            warn!("{name}: the edge queue is full, so a change is lost");
+async fn button_task(button: Button, mut input: Input<'static>) {
+    let send = |contact: Contact| {
+        if CONTACTS.try_send((button, contact, now_ms())).is_err() {
+            warn!("{button:?}: the contact queue is full, so a change is lost");
         }
     };
     loop {
         wait_stable(&mut input, Level::Low).await;
         let pressed = Instant::now();
-        info!("{name}: pressed");
-        send(true, pressed);
+        info!("{button:?}: pressed");
+        send(Contact::Closed);
         wait_stable(&mut input, Level::High).await;
         info!(
-            "{name}: released after {} ms",
+            "{button:?}: released after {} ms",
             pressed.elapsed().as_millis()
         );
-        send(false, Instant::now());
+        send(Contact::Open);
     }
 }
 

@@ -5,17 +5,42 @@ Olimex ESP32-H2-DevKit-LiPo and an Adafruit ANO wheel (5221 breakout). The
 behaviour is in a [Crux](https://github.com/redbadger/crux) core, so it runs
 in tests on the host.
 
-This repository is at an early stage. The core is a skeleton. The button and
-wheel logic is still in `firmware/logic`, and later changes move it into the
-core.
+This repository is at an early stage. The core decides the Matter Switch
+events of the five buttons. The wheel only writes to the log, and a later
+change moves it into the core.
+
+## Matter endpoints
+
+| Endpoint | Device type | Contents |
+|----------|-------------|----------|
+| 0 | Root node | The root clusters and the Thread clusters. |
+| 1 | On/Off light | The test light of rs-matter. It is a placeholder, so that a Matter controller has a device to control. |
+| 2 | Generic Switch | The centre button. |
+| 3 | Generic Switch | The up button. |
+| 4 | Generic Switch | The down button. |
+| 5 | Generic Switch | The left button. |
+| 6 | Generic Switch | The right button. |
+
+Each Generic Switch is a momentary switch with the features MS, MSR and MSL.
+It sends these Switch events:
+
+- `InitialPress` when the button goes down.
+- `LongPress` when the button stays down for 500 ms.
+- `ShortRelease` when the button goes up before the long press.
+- `LongRelease` when the button goes up after the long press.
+
+The `CurrentPosition` attribute is 1 while the button is down and 0 while it
+is up. A subscription gets each change. Each button is independent, so two
+buttons can be down at the same time. The switches do not send multi-press
+events.
 
 ## Layout
 
 | Path | Contents |
 |------|----------|
-| `shared/` | The Crux core (`shared` crate). It has no I/O and builds without std. |
-| `firmware/logic/` | Input logic with no hardware dependency: the quadrature decoder and the button timer. Its tests run on the host. |
-| `firmware/` | The ESP32-H2 firmware (`dimmer-firmware` crate). It is a Matter device on Thread (rs-matter-embassy, esp-hal, Embassy). It has its own workspace and its own nightly toolchain. |
+| `shared/` | The Crux core (`shared` crate). It has no I/O and builds without std. It has the press policy of the buttons (`features/buttons`) and the switch capability (`capabilities/switch.rs`). |
+| `firmware/logic/` | The parts of the firmware shell with no hardware dependency. Its tests run on the host. It has the quadrature decoder and the shell logic (`shell.rs`). The shell logic owns the core, runs its timers and turns its effects into Matter jobs. |
+| `firmware/` | The ESP32-H2 firmware (`dimmer-firmware` crate). It is a Matter device on Thread (rs-matter-embassy, esp-hal, Embassy). It reads the buttons and the wheel, runs the core, and does the Matter jobs. It has its own workspace and its own nightly toolchain. |
 
 ## Wiring
 

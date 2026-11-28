@@ -5,12 +5,19 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "The parts of the firmware that do not touch the hardware, so that they can be tested on the host"
+description = "The parts of the firmware shell that do not touch the hardware, so that they can be tested on the host"
 
 [lib]
 name = "logic"
 
 [dependencies]
+crux_core.workspace = true
+crux_time.workspace = true
+shared.workspace = true
+
+[dev-dependencies]
+# Tests run on the host, so they use `std`. The library build must not use it.
+shared = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true
